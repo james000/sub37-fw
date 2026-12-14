@@ -12,7 +12,7 @@ license = {text = "MIT"}
 dependencies = []
 
 [project.optional-dependencies]
-analysis = ["capstone>=5"]
+analysis = ["capstone>=5", "keystone-engine"]
 measure = ["numpy", "mido", "python-rtmidi", "sounddevice", "matplotlib"]
 test = ["pytest", "numpy"]
 

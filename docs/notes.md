@@ -1246,3 +1246,63 @@ and 520 (filter) and the amp equivalents; 519 and 521-526 are "reserved".
 - **Space.** 566 words in six freed blocks; the everyday build now leaves
   475 words of the reclaimed space free (largest run 184, where `diag_pwm`
   sits in its own builds). Panel image 63,904 bytes (1,632 free).
+
+## Display controller and bus (2026-12-14, traced, not on hardware)
+
+- **Bus.** The panel drives the LCD itself, over a bit-banged 8-bit
+  8080-style parallel bus. `fn_7df4(dc, byte)`: PF4 (0x4005D040) = dc
+  (0 command, 1 data), PF6 (0x4005D100) low, PF5 (0x4005D080) low, byte to
+  port E (0x4005C3FC, all 8 bits), PF5 high, PF6 high, with `fn_939c` (one
+  loop pass plus the call, about 20 cycles: 0.25 us at 80 MHz) after each
+  step. So PF6 is /CS, PF5 /WR
+  (latched on the rising edge) and PF4 A0/D-C. The display is never read
+  (no status or data reads; port D at 0x400073FC is the buttons,
+  `fn_9314`).
+- **Controller: ST7565 family** (ST7565R / NT7534 / UC1701 command set).
+  Init `fn_859c` sends the 8-byte table at 0xF0A2 (its only reference is
+  the literal at 0x85D4): A2 (bias 1/9), A1 (segment reverse), C8 (COM
+  reverse), 40 (start line 0), 25 (regulator ratio), 2F (booster,
+  regulator, follower on), AF (display on), B0. Then `fn_9636` sends A6/A7
+  (normal/inverse, flag at +8) and the object's vtable +0x10 runs.
+  Contrast `fn_8e90`: 81, then the setting clamped to 60-100 and sent as
+  bits 1-6 (`ubfx` at 0x8EAE), i.e. 30-50 of the 6-bit range.
+- **Flush** `fn_88f4` (vtable at 0xEE38, +0x10): 40, then per page p:
+  `fn_8a60` sends B0 | (7 - p), 10 | (col >> 4), col & 0xF with col =
+  0 + 4 (`adds r4, r4, #4` at 0x8A76: 132-column controller, visible
+  columns 4-131 under A1), then 128 data bytes from the frame buffer. C8
+  plus the reversed page order gives the MSB-at-top layout. `fn_8eba`
+  clears (same addressing, zeros). The main loop flushes the whole frame
+  every pass (0x3FA0) and re-runs the init `fn_859c` on a timer (0x3F8E;
+  the usual ST7565 recovery from ESD upsets). Power-up (0x6B30-0x6B5A)
+  pulses a GPIO (the reset line, presumably) with `fn_9368` delays (250
+  loop passes), then inits and clears.
+
+### Feasibility of an SSD1306 / SSD1309 / SH1106 OLED (software side)
+
+These 128x64 OLED controllers use the same page addressing (B0-B7, 10/00
+column, 40 start line, A0/A1, C0/C8, A6/A7, 81 contrast, AF), the same
+frame layout, and an 8080 parallel mode (SSD1309 modules commonly expose
+it; SSD1306/SH1106 modules are usually SPI/I2C only). The panel never reads
+the display, so the missing busy/status reads don't matter. Write timing
+(about 0.25 us per phase, some 1.5 us per byte) is well above the SSD130x
+8080 minimums (cycle 300 ns, WR low/high 60 ns, from memory of the
+datasheets: check against the chosen part).
+Changes needed:
+
+1. **Init table** (8 bytes at 0xF0A2, fixed length 8; same-size data edit).
+   A2, 25 and 2F are ST7565-only, and on SSD1306/SSD1309 2F is ACTIVATE
+   SCROLL. Candidates (E3 = NOP; reset defaults cover mux 63, COM pins 0x12,
+   clock, precharge, VCOMH):
+   SSD1306 `A1 C8 40 8D 14 E3 AF B0` (charge pump on);
+   SSD1309 `A1 C8 40 E3 E3 E3 AF B0` (external VCC);
+   SH1106 `A1 C8 40 AD 8B E3 AF B0` (DC-DC on).
+   The periodic re-init then resends only harmless commands (no AE, so no
+   flicker).
+2. **Column offset** (0x8A76): 0 for SSD1306/SSD1309 (128 columns), most
+   likely 2 for SH1106 (132), depending on the module.
+3. **Contrast** (0x8EAE): 30-50 of a 0-255 range is dim; e.g. `lsls r1, r4,
+   #1` (120-200), or a curve.
+4. Possibly: a longer reset and power-up wait if the module needs VCC
+   settled before AF (SSD1306: about 100 ms), and burn-in mitigation for
+   the static home screen (dim or blank after idle, or shift the start
+   line/offset): new code, room permitting.
